@@ -1,0 +1,970 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GoComet - British Auction RFQ System</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#f0f5ff',
+              100: '#e0ecff',
+              500: '#2563eb',
+              600: '#1d4ed8',
+              700: '#1e40af',
+            }
+          }
+        }
+      }
+    }
+  </script>
+</head>
+<body class="bg-slate-50 text-slate-800 antialiased min-h-screen">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback } = React;
+    const API_BASE = '/api';
+
+    // API Helpers
+    async function apiFetchRFQs(filter = '') {
+      const url = filter ? `${API_BASE}/rfqs?status_filter=${filter}` : `${API_BASE}/rfqs`;
+      const res = await fetch(url);
+      return res.json();
+    }
+
+    async function apiFetchRFQDetails(id) {
+      const res = await fetch(`${API_BASE}/rfqs/${id}`);
+      return res.json();
+    }
+
+    async function apiCreateRFQ(payload) {
+      const res = await fetch(`${API_BASE}/rfqs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: 'Failed to create RFQ' }));
+        throw new Error(err.detail || 'Failed to create RFQ');
+      }
+      return res.json();
+    }
+
+    async function apiSubmitQuote(rfqId, payload) {
+      const res = await fetch(`${API_BASE}/rfqs/${rfqId}/quotes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: 'Failed to submit quote' }));
+        throw new Error(err.detail || 'Failed to submit quote');
+      }
+      return res.json();
+    }
+
+    // Countdown Timer Component
+    function CountdownTimer({ targetIso, triggerWindowMinutes }) {
+      const [timeLeft, setTimeLeft] = useState('');
+      const [isUrgent, setIsUrgent] = useState(false);
+      const [isFinished, setIsFinished] = useState(false);
+
+      useEffect(() => {
+        function calculate() {
+          const target = new Date(targetIso).getTime();
+          const now = new Date().getTime();
+          const diff = target - now;
+
+          if (diff <= 0) {
+            setTimeLeft('00:00:00');
+            setIsFinished(true);
+            return;
+          }
+
+          setIsFinished(false);
+          const minutesRemaining = diff / (1000 * 60);
+          setIsUrgent(minutesRemaining <= (triggerWindowMinutes || 10));
+
+          const hours = Math.floor(diff / (1000 * 60 * 60));
+          const mins = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+          const secs = Math.floor((diff % (1000 * 60)) / 1000);
+
+          setTimeLeft([
+            hours.toString().padStart(2, '0'),
+            mins.toString().padStart(2, '0'),
+            secs.toString().padStart(2, '0')
+          ].join(':'));
+        }
+
+        calculate();
+        const timer = setInterval(calculate, 1000);
+        return () => clearInterval(timer);
+      }, [targetIso, triggerWindowMinutes]);
+
+      if (isFinished) {
+        return (
+          <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-300">
+            <i className="fa-solid fa-lock mr-1 text-slate-500"></i> Closed
+          </span>
+        );
+      }
+
+      return (
+        <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${
+          isUrgent ? 'bg-rose-50 text-rose-700 border-rose-300 animate-pulse' : 'bg-emerald-50 text-emerald-700 border-emerald-300'
+        }`}>
+          <i className="fa-regular fa-clock mr-1"></i>
+          {timeLeft}
+          {isUrgent && <span className="ml-1 text-[9px] font-sans uppercase font-bold text-rose-600 bg-rose-100 px-1 rounded">Window</span>}
+        </span>
+      );
+    }
+
+    // App Main Component
+    function App() {
+      const [view, setView] = useState('list');
+      const [selectedRfqId, setSelectedRfqId] = useState(null);
+      const [rfqs, setRfqs] = useState([]);
+      const [selectedRfq, setSelectedRfq] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [filter, setFilter] = useState('ALL');
+      const [activeTab, setActiveTab] = useState('bids');
+
+      // Modals
+      const [isCreateOpen, setIsCreateOpen] = useState(false);
+      const [isQuoteOpen, setIsQuoteOpen] = useState(false);
+      const [toast, setToast] = useState(null);
+
+      // Create Form State
+      const [createForm, setCreateForm] = useState({
+        reference_id: '',
+        title: '',
+        bid_start_time: new Date().toISOString().slice(0, 16),
+        bid_close_time: new Date(Date.now() + 60 * 60 * 1000).toISOString().slice(0, 16),
+        forced_bid_close_time: new Date(Date.now() + 180 * 60 * 1000).toISOString().slice(0, 16),
+        pickup_service_date: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+        trigger_window_minutes: 10,
+        extension_duration_minutes: 5,
+        trigger_type: 'L1_RANK_CHANGE'
+      });
+      const [createError, setCreateError] = useState('');
+      const [createLoading, setCreateLoading] = useState(false);
+
+      // Quote Form State
+      const [quoteForm, setQuoteForm] = useState({
+        carrier_name: '',
+        freight_charges: '',
+        origin_charges: '',
+        destination_charges: '',
+        transit_time: '3-5 Days',
+        quote_validity: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+      });
+      const [quoteError, setQuoteError] = useState('');
+      const [quoteLoading, setQuoteLoading] = useState(false);
+
+      const loadRFQs = useCallback(async () => {
+        try {
+          const data = await apiFetchRFQs();
+          setRfqs(data);
+        } catch (err) {
+          console.error(err);
+        } finally {
+          setLoading(false);
+        }
+      }, []);
+
+      const loadSelectedRFQ = useCallback(async (id) => {
+        if (!id) return;
+        try {
+          const data = await apiFetchRFQDetails(id);
+          setSelectedRfq(data);
+        } catch (err) {
+          console.error(err);
+        }
+      }, []);
+
+      useEffect(() => {
+        loadRFQs();
+      }, [loadRFQs]);
+
+      useEffect(() => {
+        const interval = setInterval(() => {
+          loadRFQs();
+          if (selectedRfqId) loadSelectedRFQ(selectedRfqId);
+        }, 3000);
+        return () => clearInterval(interval);
+      }, [selectedRfqId, loadRFQs, loadSelectedRFQ]);
+
+      const showToast = (msg) => {
+        setToast(msg);
+        setTimeout(() => setToast(null), 5000);
+      };
+
+      const handleCreateSubmit = async (e) => {
+        e.preventDefault();
+        setCreateError('');
+        const start = new Date(createForm.bid_start_time);
+        const close = new Date(createForm.bid_close_time);
+        const forced = new Date(createForm.forced_bid_close_time);
+
+        if (close <= start) {
+          setCreateError('Bid Close Time must be after Bid Start Time.');
+          return;
+        }
+        if (forced <= close) {
+          setCreateError('Rule 7: Forced Bid Close Time must always be greater than Bid Close Time.');
+          return;
+        }
+
+        setCreateLoading(true);
+        try {
+          const payload = {
+            ...createForm,
+            bid_start_time: new Date(createForm.bid_start_time).toISOString(),
+            bid_close_time: new Date(createForm.bid_close_time).toISOString(),
+            forced_bid_close_time: new Date(createForm.forced_bid_close_time).toISOString(),
+            trigger_window_minutes: parseInt(createForm.trigger_window_minutes, 10),
+            extension_duration_minutes: parseInt(createForm.extension_duration_minutes, 10),
+          };
+          await apiCreateRFQ(payload);
+          setIsCreateOpen(false);
+          loadRFQs();
+          showToast('British Auction RFQ created successfully!');
+        } catch (err) {
+          setCreateError(err.message);
+        } finally {
+          setCreateLoading(false);
+        }
+      };
+
+      const handleQuoteSubmit = async (e) => {
+        e.preventDefault();
+        setQuoteError('');
+        const freight = parseFloat(quoteForm.freight_charges) || 0;
+        const origin = parseFloat(quoteForm.origin_charges) || 0;
+        const dest = parseFloat(quoteForm.destination_charges) || 0;
+        const total = freight + origin + dest;
+
+        if (total <= 0) {
+          setQuoteError('Total charges must be greater than $0.');
+          return;
+        }
+
+        setQuoteLoading(true);
+        try {
+          await apiSubmitQuote(selectedRfq.id, {
+            carrier_name: quoteForm.carrier_name.trim(),
+            freight_charges: freight,
+            origin_charges: origin,
+            destination_charges: dest,
+            transit_time: quoteForm.transit_time.trim(),
+            quote_validity: quoteForm.quote_validity
+          });
+          setIsQuoteOpen(false);
+          loadRFQs();
+          loadSelectedRFQ(selectedRfq.id);
+          showToast('Quote placed! Dynamic British Auction rules applied.');
+        } catch (err) {
+          setQuoteError(err.message);
+        } finally {
+          setQuoteLoading(false);
+        }
+      };
+
+      const formatDateTime = (iso) => {
+        if (!iso) return '-';
+        return new Date(iso).toLocaleString([], {
+          month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+        });
+      };
+
+      const filteredRfqs = rfqs.filter(r => {
+        if (filter === 'ALL') return true;
+        return r.status.toUpperCase() === filter;
+      });
+
+      return (
+        <div className="min-h-screen bg-slate-50 flex flex-col font-sans">
+          {/* Header */}
+          <header className="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+              <div className="flex items-center space-x-3 cursor-pointer" onClick={() => { setView('list'); setSelectedRfqId(null); }}>
+                <div className="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-md shadow-blue-500/20">
+                  <i className="fa-solid fa-gavel text-lg"></i>
+                </div>
+                <div>
+                  <div className="flex items-center space-x-2">
+                    <span className="font-bold text-lg text-slate-900 tracking-tight">GoComet</span>
+                    <span className="text-xs font-semibold px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
+                      British Auction RFQ
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500">Reverse Auction Procurement Engine</p>
+                </div>
+              </div>
+
+              <div className="flex items-center space-x-3">
+                {view !== 'list' && (
+                  <button
+                    onClick={() => { setView('list'); setSelectedRfqId(null); }}
+                    className="text-sm font-medium text-slate-600 hover:text-slate-900 px-3 py-1.5 rounded-lg hover:bg-slate-100 transition-colors"
+                  >
+                    <i className="fa-solid fa-arrow-left mr-1.5"></i> All Auctions
+                  </button>
+                )}
+                <button
+                  onClick={() => setIsCreateOpen(true)}
+                  className="inline-flex items-center space-x-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-sm font-semibold rounded-lg shadow-sm transition-all"
+                >
+                  <i className="fa-solid fa-plus text-xs"></i>
+                  <span>Create British RFQ</span>
+                </button>
+              </div>
+            </div>
+          </header>
+
+          {/* Toast Notification */}
+          {toast && (
+            <div className="fixed bottom-5 right-5 z-50 animate-bounce">
+              <div className="bg-slate-900 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center space-x-3 text-xs border border-slate-700">
+                <i className="fa-solid fa-circle-check text-emerald-400 text-sm"></i>
+                <span className="font-medium">{toast}</span>
+              </div>
+            </div>
+          )}
+
+          {/* Main Body */}
+          <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
+            {view === 'list' ? (
+              <div className="space-y-6">
+                {/* Banner / Toolbar */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-5 rounded-xl border border-slate-200 shadow-sm">
+                  <div>
+                    <h1 className="text-xl font-bold text-slate-900 tracking-tight">British Auction RFQs</h1>
+                    <p className="text-sm text-slate-500 mt-0.5">
+                      Suppliers compete openly by lowering prices. Automatic extensions occur if bids arrive in the trigger window.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center space-x-2">
+                    <div className="inline-flex p-1 bg-slate-100 rounded-lg text-xs font-medium">
+                      {['ALL', 'ACTIVE', 'CLOSED'].map((tab) => (
+                        <button
+                          key={tab}
+                          onClick={() => setFilter(tab)}
+                          className={`px-3 py-1.5 rounded-md transition-all ${
+                            filter === tab ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {tab.charAt(0) + tab.slice(1).toLowerCase()}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      onClick={loadRFQs}
+                      className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg border border-slate-200"
+                    >
+                      <i className="fa-solid fa-arrows-rotate text-sm"></i>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Table */}
+                <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                  {loading && rfqs.length === 0 ? (
+                    <div className="py-20 text-center">
+                      <i className="fa-solid fa-circle-notch fa-spin text-3xl text-blue-600 mb-3"></i>
+                      <p className="text-sm text-slate-500 font-medium">Loading live British Auctions...</p>
+                    </div>
+                  ) : filteredRfqs.length === 0 ? (
+                    <div className="py-20 text-center text-slate-400">
+                      <p className="text-sm font-medium">No auctions found matching filter.</p>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600 uppercase">
+                          <tr>
+                            <th className="py-3.5 px-6">RFQ ID & Route</th>
+                            <th className="py-3.5 px-4">Status</th>
+                            <th className="py-3.5 px-4">Current Lowest Bid (L1)</th>
+                            <th className="py-3.5 px-4">Bid Close Time</th>
+                            <th className="py-3.5 px-4">Forced Close Limit</th>
+                            <th className="py-3.5 px-4 text-center">Extensions</th>
+                            <th className="py-3.5 px-6 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {filteredRfqs.map((rfq) => (
+                            <tr
+                              key={rfq.id}
+                              onClick={() => { setSelectedRfqId(rfq.id); loadSelectedRFQ(rfq.id); setView('detail'); }}
+                              className="hover:bg-blue-50/40 transition-colors cursor-pointer group"
+                            >
+                              <td className="py-4 px-6">
+                                <div className="font-semibold text-slate-900 group-hover:text-blue-600 flex items-center space-x-2">
+                                  <span>{rfq.reference_id}</span>
+                                  {rfq.status === 'ACTIVE' && (
+                                    <CountdownTimer
+                                      targetIso={rfq.bid_close_time}
+                                      triggerWindowMinutes={rfq.trigger_window_minutes}
+                                    />
+                                  )}
+                                </div>
+                                <div className="text-xs text-slate-500 mt-0.5 max-w-sm truncate">
+                                  {rfq.title}
+                                </div>
+                              </td>
+
+                              <td className="py-4 px-4 whitespace-nowrap">
+                                {rfq.status === 'ACTIVE' ? (
+                                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                    <span className="w-1.5 h-1.5 mr-1.5 rounded-full bg-emerald-500 animate-ping"></span>
+                                    Active
+                                  </span>
+                                ) : rfq.status === 'FORCE_CLOSED' ? (
+                                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-100 text-purple-800 border border-purple-200">
+                                    Force Closed
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-300">
+                                    Closed
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="py-4 px-4 whitespace-nowrap">
+                                {rfq.current_lowest_bid ? (
+                                  <div>
+                                    <div className="font-bold text-slate-900 text-base">
+                                      ${rfq.current_lowest_bid.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                                    </div>
+                                    <div className="text-xs text-slate-500">
+                                      By <span className="font-medium text-slate-700">{rfq.lowest_bidder_name}</span>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-slate-400 italic">No bids yet</span>
+                                )}
+                              </td>
+
+                              <td className="py-4 px-4 whitespace-nowrap">
+                                <div className="font-medium text-slate-800">{formatDateTime(rfq.bid_close_time)}</div>
+                                <div className="text-[11px] text-slate-400">Window: last {rfq.trigger_window_minutes}m (+{rfq.extension_duration_minutes}m)</div>
+                              </td>
+
+                              <td className="py-4 px-4 whitespace-nowrap">
+                                <div className="font-medium text-slate-700 flex items-center space-x-1.5">
+                                  <i className="fa-solid fa-lock text-slate-400 text-xs"></i>
+                                  <span>{formatDateTime(rfq.forced_bid_close_time)}</span>
+                                </div>
+                                <div className="text-[11px] text-slate-400">Hard Deadline</div>
+                              </td>
+
+                              <td className="py-4 px-4 whitespace-nowrap text-center">
+                                {rfq.extensions_count > 0 ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                                    +{rfq.extensions_count} times
+                                  </span>
+                                ) : (
+                                  <span className="text-xs text-slate-400">-</span>
+                                )}
+                              </td>
+
+                              <td className="py-4 px-6 whitespace-nowrap text-right">
+                                <button
+                                  className="inline-flex items-center text-xs font-semibold text-blue-600 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 group-hover:bg-blue-100"
+                                >
+                                  <span>View Details</span>
+                                  <i className="fa-solid fa-chevron-right ml-1.5 text-[10px]"></i>
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : selectedRfq ? (
+              /* Auction Details Page */
+              <div className="space-y-6">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center space-x-3">
+                    <button
+                      onClick={() => { setView('list'); setSelectedRfqId(null); }}
+                      className="p-2 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                    >
+                      <i className="fa-solid fa-arrow-left"></i>
+                    </button>
+                    <div>
+                      <div className="flex items-center space-x-2.5">
+                        <h1 className="text-xl font-bold text-slate-900">{selectedRfq.reference_id}</h1>
+                        <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                          selectedRfq.status === 'ACTIVE' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'
+                        }`}>
+                          {selectedRfq.status}
+                        </span>
+                      </div>
+                      <p className="text-sm text-slate-500 mt-0.5">{selectedRfq.title}</p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center space-x-3">
+                    <button
+                      onClick={() => loadSelectedRFQ(selectedRfq.id)}
+                      className="p-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                    >
+                      <i className="fa-solid fa-arrows-rotate text-sm"></i>
+                    </button>
+                    {selectedRfq.status === 'ACTIVE' && (
+                      <button
+                        onClick={() => setIsQuoteOpen(true)}
+                        className="inline-flex items-center space-x-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg shadow-sm"
+                      >
+                        <i className="fa-solid fa-hand-holding-dollar"></i>
+                        <span>Submit Carrier Quote</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Top Metrics Cards */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                  <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-2">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">Winning Bid (L1)</div>
+                    {selectedRfq.current_lowest_bid ? (
+                      <div>
+                        <div className="text-3xl font-extrabold text-slate-900 tracking-tight">
+                          ${selectedRfq.current_lowest_bid.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-1">
+                          Held by: <strong className="text-slate-700">{selectedRfq.lowest_bidder_name}</strong>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="py-2 text-sm text-slate-400 italic">No quotes submitted yet</div>
+                    )}
+                    <div className="pt-2 border-t border-slate-100 flex justify-between text-xs text-slate-500">
+                      <span>Total Quotes: <strong className="text-slate-800">{selectedRfq.quotes?.length || 0}</strong></span>
+                      <span>Extensions: <strong className="text-amber-600">+{selectedRfq.extensions_count || 0}</strong></span>
+                    </div>
+                  </div>
+
+                  <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-2">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">Auction Clock</div>
+                    <div>
+                      <div className="text-xs text-slate-500 mb-1">Time Remaining:</div>
+                      {selectedRfq.status === 'ACTIVE' ? (
+                        <CountdownTimer
+                          targetIso={selectedRfq.bid_close_time}
+                          triggerWindowMinutes={selectedRfq.trigger_window_minutes}
+                        />
+                      ) : (
+                        <span className="text-sm font-semibold text-slate-600">Auction has ended</span>
+                      )}
+                    </div>
+                    <div className="pt-2 border-t border-slate-100 space-y-1 text-xs">
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Current Close:</span>
+                        <span className="font-semibold text-slate-800">{formatDateTime(selectedRfq.bid_close_time)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Forced Close Limit:</span>
+                        <span className="font-semibold text-purple-700">{formatDateTime(selectedRfq.forced_bid_close_time)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="bg-blue-50/50 p-5 rounded-xl border border-blue-200 shadow-sm space-y-2 text-xs">
+                    <div className="font-semibold uppercase tracking-wider text-blue-900">British Auction Config</div>
+                    <div className="bg-white p-2 rounded-lg border border-blue-100 flex justify-between">
+                      <span className="text-slate-600">Trigger Window (X):</span>
+                      <strong className="text-slate-900">{selectedRfq.trigger_window_minutes} mins</strong>
+                    </div>
+                    <div className="bg-white p-2 rounded-lg border border-blue-100 flex justify-between">
+                      <span className="text-slate-600">Extension Duration (Y):</span>
+                      <strong className="text-slate-900">+{selectedRfq.extension_duration_minutes} mins</strong>
+                    </div>
+                    <div className="bg-white p-2 rounded-lg border border-blue-100">
+                      <div className="text-slate-500">Rule:</div>
+                      <strong className="text-blue-700">{selectedRfq.trigger_type}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Tabs for Bids & Activity */}
+                <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                  <div className="flex border-b border-slate-200 px-6 pt-3 space-x-6">
+                    <button
+                      onClick={() => setActiveTab('bids')}
+                      className={`pb-3 text-sm font-semibold border-b-2 flex items-center space-x-2 ${
+                        activeTab === 'bids' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500'
+                      }`}
+                    >
+                      <i className="fa-solid fa-list-ol"></i>
+                      <span>Supplier Bids & Ranking ({selectedRfq.quotes?.length || 0})</span>
+                    </button>
+                    <button
+                      onClick={() => setActiveTab('activity')}
+                      className={`pb-3 text-sm font-semibold border-b-2 flex items-center space-x-2 ${
+                        activeTab === 'activity' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500'
+                      }`}
+                    >
+                      <i className="fa-solid fa-clock-rotate-left"></i>
+                      <span>Activity Log ({selectedRfq.activity_logs?.length || 0})</span>
+                    </button>
+                  </div>
+
+                  <div className="p-6">
+                    {activeTab === 'bids' ? (
+                      selectedRfq.quotes?.length === 0 ? (
+                        <div className="py-12 text-center text-slate-400">
+                          <p className="text-sm font-medium">No quotes submitted yet.</p>
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600 uppercase">
+                              <tr>
+                                <th className="py-3 px-4">Rank</th>
+                                <th className="py-3 px-4">Carrier Name</th>
+                                <th className="py-3 px-4 text-right">Freight Charges</th>
+                                <th className="py-3 px-4 text-right">Origin Charges</th>
+                                <th className="py-3 px-4 text-right">Dest. Charges</th>
+                                <th className="py-3 px-4 text-right">Total Quote</th>
+                                <th className="py-3 px-4">Transit Time</th>
+                                <th className="py-3 px-4">Validity</th>
+                                <th className="py-3 px-4">Submitted At</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {selectedRfq.quotes.map((q) => (
+                                <tr key={q.id} className={q.rank === 'L1' ? 'bg-emerald-50/50' : 'hover:bg-slate-50'}>
+                                  <td className="py-3.5 px-4 whitespace-nowrap">
+                                    {q.rank === 'L1' ? (
+                                      <span className="px-2.5 py-1 rounded bg-emerald-500 text-white font-bold text-xs">
+                                        <i className="fa-solid fa-trophy mr-1"></i> L1
+                                      </span>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-xs">
+                                        {q.rank || '-'}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-3.5 px-4 font-semibold text-slate-900">{q.carrier_name}</td>
+                                  <td className="py-3.5 px-4 text-right font-mono text-slate-700">${q.freight_charges.toFixed(2)}</td>
+                                  <td className="py-3.5 px-4 text-right font-mono text-slate-700">${q.origin_charges.toFixed(2)}</td>
+                                  <td className="py-3.5 px-4 text-right font-mono text-slate-700">${q.destination_charges.toFixed(2)}</td>
+                                  <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900 text-base">${q.total_amount.toFixed(2)}</td>
+                                  <td className="py-3.5 px-4 text-slate-700 font-medium">{q.transit_time}</td>
+                                  <td className="py-3.5 px-4 text-slate-600 text-xs">{q.quote_validity}</td>
+                                  <td className="py-3.5 px-4 text-slate-500 text-xs">{formatDateTime(q.submitted_at)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )
+                    ) : (
+                      /* Activity Log */
+                      <div className="space-y-4">
+                        {selectedRfq.activity_logs?.map((l) => (
+                          <div key={l.id} className={`p-4 rounded-xl border text-sm ${
+                            l.event_type === 'AUCTION_EXTENDED' ? 'bg-amber-50 border-amber-200 text-amber-950' : 'bg-slate-50 border-slate-200 text-slate-800'
+                          }`}>
+                            <div className="flex justify-between items-center mb-1">
+                              <span className="font-bold flex items-center space-x-2">
+                                <span>{l.title}</span>
+                                {l.event_type === 'AUCTION_EXTENDED' && (
+                                  <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-amber-200 text-amber-900">
+                                    Extension Triggered
+                                  </span>
+                                )}
+                              </span>
+                              <span className="text-xs text-slate-500">{formatDateTime(l.created_at)}</span>
+                            </div>
+                            <p className="text-xs text-slate-600">{l.details}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </main>
+
+          {/* Create Modal */}
+          {isCreateOpen && (
+            <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl">
+                <div className="flex justify-between items-center mb-4 border-b pb-3">
+                  <h3 className="font-bold text-lg text-slate-900">Create British RFQ</h3>
+                  <button onClick={() => setIsCreateOpen(false)} className="text-slate-400 hover:text-slate-600">
+                    <i className="fa-solid fa-xmark text-lg"></i>
+                  </button>
+                </div>
+
+                {createError && (
+                  <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs font-semibold text-rose-700">
+                    {createError}
+                  </div>
+                )}
+
+                <form onSubmit={handleCreateSubmit} className="space-y-4 text-xs">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="font-bold block mb-1">RFQ Reference ID *</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="RFQ-2026-CHN-USA"
+                        value={createForm.reference_id}
+                        onChange={(e) => setCreateForm({ ...createForm, reference_id: e.target.value })}
+                        className="w-full p-2 border rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold block mb-1">Pickup / Service Date *</label>
+                      <input
+                        type="date"
+                        required
+                        value={createForm.pickup_service_date}
+                        onChange={(e) => setCreateForm({ ...createForm, pickup_service_date: e.target.value })}
+                        className="w-full p-2 border rounded-md"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="font-bold block mb-1">Route / Cargo Description *</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. 40ft Container - Mumbai to Dubai"
+                      value={createForm.title}
+                      onChange={(e) => setCreateForm({ ...createForm, title: e.target.value })}
+                      className="w-full p-2 border rounded-md"
+                    />
+                  </div>
+
+                  <div className="p-3 bg-slate-50 border rounded-lg space-y-2">
+                    <div className="font-bold text-slate-700">Timeline:</div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-slate-500 mb-0.5">Start Time</label>
+                        <input
+                          type="datetime-local"
+                          required
+                          value={createForm.bid_start_time}
+                          onChange={(e) => setCreateForm({ ...createForm, bid_start_time: e.target.value })}
+                          className="w-full p-1.5 border rounded"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-500 mb-0.5">Close Time</label>
+                        <input
+                          type="datetime-local"
+                          required
+                          value={createForm.bid_close_time}
+                          onChange={(e) => setCreateForm({ ...createForm, bid_close_time: e.target.value })}
+                          className="w-full p-1.5 border rounded"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-purple-700 font-bold mb-0.5">Forced Close Limit *</label>
+                        <input
+                          type="datetime-local"
+                          required
+                          value={createForm.forced_bid_close_time}
+                          onChange={(e) => setCreateForm({ ...createForm, forced_bid_close_time: e.target.value })}
+                          className="w-full p-1.5 border border-purple-300 bg-purple-50 rounded"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg space-y-2">
+                    <div className="font-bold text-blue-900">British Auction Rules:</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-slate-600">Trigger Window (X mins)</label>
+                        <input
+                          type="number"
+                          min="1"
+                          required
+                          value={createForm.trigger_window_minutes}
+                          onChange={(e) => setCreateForm({ ...createForm, trigger_window_minutes: e.target.value })}
+                          className="w-full p-1.5 border rounded bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-600">Extension (Y mins)</label>
+                        <input
+                          type="number"
+                          min="1"
+                          required
+                          value={createForm.extension_duration_minutes}
+                          onChange={(e) => setCreateForm({ ...createForm, extension_duration_minutes: e.target.value })}
+                          className="w-full p-1.5 border rounded bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] text-slate-600 mb-1">Trigger Condition</label>
+                      <select
+                        value={createForm.trigger_type}
+                        onChange={(e) => setCreateForm({ ...createForm, trigger_type: e.target.value })}
+                        className="w-full p-1.5 border rounded bg-white"
+                      >
+                        <option value="BID_RECEIVED">a) Bid Received in Last X Minutes</option>
+                        <option value="ANY_RANK_CHANGE">b) Any Supplier Rank Change in Last X Minutes</option>
+                        <option value="L1_RANK_CHANGE">c) Lowest Bidder (L1) Rank Change in Last X Minutes</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end space-x-2 pt-2">
+                    <button type="button" onClick={() => setIsCreateOpen(false)} className="px-3 py-1.5 border rounded">
+                      Cancel
+                    </button>
+                    <button type="submit" disabled={createLoading} className="px-4 py-1.5 bg-blue-600 text-white rounded font-bold">
+                      {createLoading ? 'Publishing...' : 'Publish RFQ'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* Quote Modal */}
+          {isQuoteOpen && selectedRfq && (
+            <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl">
+                <div className="flex justify-between items-center mb-4 border-b pb-3">
+                  <h3 className="font-bold text-base text-slate-900">Submit Quote as Carrier</h3>
+                  <button onClick={() => setIsQuoteOpen(false)} className="text-slate-400 hover:text-slate-600">
+                    <i className="fa-solid fa-xmark"></i>
+                  </button>
+                </div>
+
+                {quoteError && (
+                  <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs font-semibold text-rose-700">
+                    {quoteError}
+                  </div>
+                )}
+
+                <form onSubmit={handleQuoteSubmit} className="space-y-4 text-xs">
+                  <div>
+                    <label className="font-bold block mb-1">Carrier / Forwarder Name *</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. Maersk Line, Hapag-Lloyd, MSC"
+                      value={quoteForm.carrier_name}
+                      onChange={(e) => setQuoteForm({ ...quoteForm, carrier_name: e.target.value })}
+                      className="w-full p-2 border rounded-md"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="font-semibold block mb-0.5">Freight ($) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        required
+                        value={quoteForm.freight_charges}
+                        onChange={(e) => setQuoteForm({ ...quoteForm, freight_charges: e.target.value })}
+                        className="w-full p-1.5 border rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-semibold block mb-0.5">Origin ($) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        required
+                        value={quoteForm.origin_charges}
+                        onChange={(e) => setQuoteForm({ ...quoteForm, origin_charges: e.target.value })}
+                        className="w-full p-1.5 border rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-semibold block mb-0.5">Dest ($) *</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        required
+                        value={quoteForm.destination_charges}
+                        onChange={(e) => setQuoteForm({ ...quoteForm, destination_charges: e.target.value })}
+                        className="w-full p-1.5 border rounded"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="p-3 bg-slate-50 border rounded-lg flex justify-between items-center">
+                    <span className="font-semibold text-slate-600">Total Calculated Bid:</span>
+                    <strong className="text-base font-mono text-slate-900">
+                      ${((parseFloat(quoteForm.freight_charges) || 0) + (parseFloat(quoteForm.origin_charges) || 0) + (parseFloat(quoteForm.destination_charges) || 0)).toFixed(2)}
+                    </strong>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="font-semibold block mb-0.5">Transit Time *</label>
+                      <input
+                        type="text"
+                        required
+                        value={quoteForm.transit_time}
+                        onChange={(e) => setQuoteForm({ ...quoteForm, transit_time: e.target.value })}
+                        className="w-full p-1.5 border rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-semibold block mb-0.5">Quote Validity *</label>
+                      <input
+                        type="date"
+                        required
+                        value={quoteForm.quote_validity}
+                        onChange={(e) => setQuoteForm({ ...quoteForm, quote_validity: e.target.value })}
+                        className="w-full p-1.5 border rounded"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end space-x-2 pt-2">
+                    <button type="button" onClick={() => setIsQuoteOpen(false)} className="px-3 py-1.5 border rounded">
+                      Cancel
+                    </button>
+                    <button type="submit" disabled={quoteLoading} className="px-4 py-1.5 bg-emerald-600 text-white rounded font-bold">
+                      {quoteLoading ? 'Submitting...' : 'Submit & Place Bid'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
